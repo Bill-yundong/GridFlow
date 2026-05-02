@@ -11,8 +11,8 @@ import type {
 } from './types';
 
 const DEFAULT_CONFIG: PowerFlowConfig = {
-  maxIterations: 100,
-  tolerance: 0.0001,
+  maxIterations: 500,
+  tolerance: 1e-2,
   baseVoltage: 220
 };
 

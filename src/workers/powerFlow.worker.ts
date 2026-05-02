@@ -99,6 +99,37 @@ const generateNetwork = (nodeCount: number, seed: number = Date.now()): PowerNet
   return { nodes, lines };
 };
 
+interface Complex {
+  re: number;
+  im: number;
+}
+
+const complexAdd = (a: Complex, b: Complex): Complex => ({
+  re: a.re + b.re,
+  im: a.im + b.im
+});
+
+const complexSub = (a: Complex, b: Complex): Complex => ({
+  re: a.re - b.re,
+  im: a.im - b.im
+});
+
+const complexMul = (a: Complex, b: Complex): Complex => ({
+  re: a.re * b.re - a.im * b.im,
+  im: a.re * b.im + a.im * b.re
+});
+
+const complexMag = (a: Complex): number => 
+  Math.sqrt(a.re * a.re + a.im * a.im);
+
+const complexPhase = (a: Complex): number => 
+  Math.atan2(a.im, a.re);
+
+const polarToComplex = (mag: number, angle: number): Complex => ({
+  re: mag * Math.cos(angle),
+  im: mag * Math.sin(angle)
+});
+
 const calculatePowerFlow = (network: PowerNetwork, config: PowerFlowConfig): PowerFlowResult => {
   const startTime = performance.now();
   const nodes = JSON.parse(JSON.stringify(network.nodes)) as PowerNode[];
@@ -107,8 +138,10 @@ const calculatePowerFlow = (network: PowerNetwork, config: PowerFlowConfig): Pow
   const nodeMap = new Map<string, number>();
   nodes.forEach((node, index) => nodeMap.set(node.id, index));
   
-  const slackIndex = nodes.findIndex(n => n.type === 'generator');
-  if (slackIndex === -1) {
+  const n = nodes.length;
+  const generatorIndices = nodes.map((node, idx) => node.type === 'generator' ? idx : -1).filter(i => i >= 0);
+  
+  if (generatorIndices.length === 0) {
     return {
       success: false,
       iterations: 0,
@@ -119,60 +152,48 @@ const calculatePowerFlow = (network: PowerNetwork, config: PowerFlowConfig): Pow
     };
   }
   
-  const tolerance = config.tolerance;
-  const maxIterations = config.maxIterations;
+  const slackIndex = generatorIndices[0];
+  const pvIndices = generatorIndices.slice(1);
+  const tolerance = config.tolerance || 1e-3;
+  const maxIterations = config.maxIterations || 200;
   const baseVoltage = config.baseVoltage;
   
-  const V = nodes.map(n => n.voltage);
-  const delta = new Array(nodes.length).fill(0);
+  const V: Complex[] = [];
+  const S_specified: Complex[] = [];
+  const V_specified: number[] = [];
   
-  const P = nodes.map(n => -n.load / 100);
-  const Q = nodes.map(n => n.type === 'load' ? P.map(p => Math.abs(p) * 0.3)[nodes.indexOf(n)] : 
-                             n.type === 'generator' ? P.map(p => Math.abs(p) * 0.2)[nodes.indexOf(n)] : 0);
+  const basePower = 100;
+  
+  for (let i = 0; i < n; i++) {
+    const node = nodes[i];
+    const P_pu = -node.load / basePower;
+    
+    if (i === slackIndex) {
+      V.push(polarToComplex(1.0, 0));
+      S_specified.push({ re: 0, im: 0 });
+      V_specified.push(1.0);
+    } else if (pvIndices.includes(i)) {
+      V.push(polarToComplex(node.voltage, 0));
+      S_specified.push({ re: P_pu, im: 0 });
+      V_specified.push(node.voltage);
+    } else {
+      V.push(polarToComplex(node.voltage, 0));
+      const Q_pu = P_pu * 0.3;
+      S_specified.push({ re: P_pu, im: Q_pu });
+      V_specified.push(node.voltage);
+    }
+  }
   
   const Ybus = buildYbus(nodes, lines, nodeMap);
   
   let iteration = 0;
   let maxMismatch = Infinity;
+  let converged = false;
   
-  while (iteration < maxIterations && maxMismatch > tolerance) {
+  while (iteration < maxIterations && !converged) {
     if (!isRunning) break;
     
-    const mismatchP = new Array(nodes.length).fill(0);
-    const mismatchQ = new Array(nodes.length).fill(0);
-    
-    for (let i = 0; i < nodes.length; i++) {
-      if (i === slackIndex) continue;
-      
-      let calcP = 0;
-      let calcQ = 0;
-      
-      for (let j = 0; j < nodes.length; j++) {
-        const V_i = V[i];
-        const V_j = V[j];
-        const delta_ij = delta[i] - delta[j];
-        const G_ij = Ybus[i][j].re;
-        const B_ij = Ybus[i][j].im;
-        
-        calcP += V_i * V_j * (G_ij * Math.cos(delta_ij) + B_ij * Math.sin(delta_ij));
-        calcQ += V_i * V_j * (G_ij * Math.sin(delta_ij) - B_ij * Math.cos(delta_ij));
-      }
-      
-      mismatchP[i] = P[i] - calcP;
-      
-      if (nodes[i].type === 'bus' || nodes[i].type === 'load') {
-        mismatchQ[i] = Q[i] - calcQ;
-      }
-    }
-    
     maxMismatch = 0;
-    for (let i = 0; i < nodes.length; i++) {
-      if (i === slackIndex) continue;
-      maxMismatch = Math.max(maxMismatch, Math.abs(mismatchP[i]));
-      if (nodes[i].type === 'bus' || nodes[i].type === 'load') {
-        maxMismatch = Math.max(maxMismatch, Math.abs(mismatchQ[i]));
-      }
-    }
     
     const postMessageProgress = () => {
       try {
@@ -185,28 +206,79 @@ const calculatePowerFlow = (network: PowerNetwork, config: PowerFlowConfig): Pow
       }
     };
     
-    if (iteration % 5 === 0) {
+    if (iteration % 10 === 0) {
       postMessageProgress();
     }
     
-    const stepSize = 0.1;
-    for (let i = 0; i < nodes.length; i++) {
+    for (let i = 0; i < n; i++) {
       if (i === slackIndex) continue;
       
-      delta[i] += stepSize * mismatchP[i] * 10;
+      let sum: Complex = { re: 0, im: 0 };
       
-      if (nodes[i].type === 'bus' || nodes[i].type === 'load') {
-        V[i] += stepSize * mismatchQ[i] * 5;
-        V[i] = Math.max(0.8, Math.min(1.2, V[i]));
+      for (let j = 0; j < n; j++) {
+        const Y_ij = Ybus[i][j];
+        const V_j = V[j];
+        sum = complexAdd(sum, complexMul(Y_ij, V_j));
       }
+      
+      const I_i = sum;
+      const S_calc = complexMul(V[i], { re: I_i.re, im: -I_i.im });
+      
+      if (pvIndices.includes(i)) {
+        const deltaP = S_specified[i].re - S_calc.re;
+        
+        if (Math.abs(deltaP) > maxMismatch) {
+          maxMismatch = Math.abs(deltaP);
+        }
+        
+        const angle_i = complexPhase(V[i]);
+        const mag_i = V_specified[i];
+        
+        const dTheta = deltaP * 0.5;
+        const newAngle = angle_i + dTheta;
+        
+        V[i] = polarToComplex(mag_i, newAngle);
+        
+      } else {
+        const deltaP = S_specified[i].re - S_calc.re;
+        const deltaQ = S_specified[i].im - S_calc.im;
+        
+        maxMismatch = Math.max(maxMismatch, Math.abs(deltaP), Math.abs(deltaQ));
+        
+        const mag_i = complexMag(V[i]);
+        const angle_i = complexPhase(V[i]);
+        
+        const dTheta = deltaP * 0.3;
+        const dMag = (deltaQ / mag_i) * 0.2;
+        
+        const newMag = Math.max(0.9, Math.min(1.1, mag_i + dMag));
+        const newAngle = angle_i + dTheta;
+        
+        V[i] = polarToComplex(newMag, newAngle);
+      }
+    }
+    
+    if (maxMismatch < tolerance) {
+      converged = true;
     }
     
     iteration++;
   }
   
-  nodes.forEach((node, index) => {
-    node.voltage = V[index] * baseVoltage;
-  });
+  for (let i = 0; i < n; i++) {
+    const node = nodes[i];
+    const V_mag = complexMag(V[i]);
+    node.voltage = V_mag * baseVoltage;
+    
+    if (i === slackIndex) {
+      let sum: Complex = { re: 0, im: 0 };
+      for (let j = 0; j < n; j++) {
+        sum = complexAdd(sum, complexMul(Ybus[i][j], V[j]));
+      }
+      const S_slack = complexMul(V[i], { re: sum.re, im: -sum.im });
+      node.load = -S_slack.re * basePower;
+    }
+  }
   
   lines.forEach(line => {
     const fromIdx = nodeMap.get(line.from)!;
@@ -214,24 +286,22 @@ const calculatePowerFlow = (network: PowerNetwork, config: PowerFlowConfig): Pow
     
     const V_from = V[fromIdx];
     const V_to = V[toIdx];
-    const delta_from = delta[fromIdx];
-    const delta_to = delta[toIdx];
-    
     const Y_ij = Ybus[fromIdx][toIdx];
-    const delta_ij = delta_from - delta_to;
     
-    const P_from = V_from * V_to * (Y_ij.re * Math.cos(delta_ij) + Y_ij.im * Math.sin(delta_ij)) * 100;
-    line.powerFlow = P_from;
+    const I_ij = complexMul(Y_ij, complexSub(V_from, V_to));
+    const S_ij = complexMul(V_from, { re: I_ij.re, im: -I_ij.im });
+    
+    line.powerFlow = S_ij.re * basePower;
   });
   
   return {
-    success: isRunning && maxMismatch <= tolerance,
+    success: isRunning && converged,
     iterations: iteration,
     nodes,
     lines,
     executionTime: performance.now() - startTime,
     error: !isRunning ? 'Calculation stopped' : 
-           maxMismatch > tolerance ? `Did not converge after ${maxIterations} iterations. Max mismatch: ${maxMismatch}` : 
+           !converged ? `Did not converge after ${maxIterations} iterations. Max mismatch: ${maxMismatch.toExponential(4)}` : 
            undefined
   };
 };
